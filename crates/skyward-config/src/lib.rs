@@ -44,6 +44,9 @@ pub mod ramdisk {
 #[derive(Debug, Clone, Deserialize)]
 pub struct DeviceConfig {
     pub device: Device,
+    /// Open the decrypt page on a normal recovery start.
+    #[serde(default)]
+    pub decrypt_on_start: bool,
     #[serde(default)]
     pub display: Display,
     #[serde(default)]
@@ -58,6 +61,10 @@ pub struct DeviceConfig {
     pub firmware: Option<FirmwarePartition>,
     #[serde(default, rename = "service")]
     pub services: Vec<Service>,
+    /// Libraries from the installed system to preload for the vendor
+    /// programs that discover and use the phone's keys.
+    #[serde(default)]
+    pub vendor_crypto_preloads: Vec<String>,
     /// The vibration motor's click, on phones that have one.
     #[serde(default)]
     pub haptics: Option<Haptics>,
@@ -330,6 +337,9 @@ pub struct Touch {
     /// step of starting the controller.
     #[serde(default)]
     pub writes: Vec<Write>,
+    /// Reapply the writes this many milliseconds after the display wakes.
+    #[serde(default)]
+    pub wake_delay_ms: Option<u64>,
 }
 
 /// Partitions as the phone itself mounts them.
@@ -704,6 +714,14 @@ mod tests {
             assert!(with(&format!("user = \"system\"\ngroup = \"system\"\nmode = 0o664\npaths = [\"{bad}\"]")).is_err(), "{bad} is refused");
         }
         assert!(DeviceConfig::parse("[device]\ncodename = \"x\"\n").unwrap().owners.is_empty(), "a phone may need none");
+    }
+
+    #[test]
+    fn the_decrypt_page_opens_at_startup_only_when_configured() {
+        let athens = DeviceConfig::parse(include_str!("../../../devices/athens.toml")).unwrap();
+        let nezha = DeviceConfig::parse(include_str!("../../../devices/nezha.toml")).unwrap();
+        assert!(athens.decrypt_on_start);
+        assert!(!nezha.decrypt_on_start);
     }
 
     #[test]

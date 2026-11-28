@@ -1,3 +1,8 @@
+# The installed vendor's crypto services and SKU detection may need C++
+# symbols added after the stock recovery's runtime was built.
+vendor_crypto_preloads = ["/vendor/lib64/libc++.so"]
+decrypt_on_start = true
+
 [device]
 codename = "athens"
 brand = "Redmi"
@@ -13,21 +18,22 @@ height = 2510
 density = 480
 
 [modules]
+# These sources also supply nxp-nci, loaded when the recovery starts the
+# secure element used by the installed system's NXP Weaver.
 sources = ["vendor_boot", "vendor_dlkm", "vendor", "system_dlkm"]
 # The touchscreen: FocalTech's, over SPI behind Xiaomi's touch layer, the
 # one touch driver the phone's own modules.load lists.
 load = ["focaltech_touch_3685g"]
 
-# As on the 17 Ultra, the controller comes back from its reset sending raw
-# frames for /odm/lib64/libtouchreport.so, which a recovery runs none of;
-# told through Xiaomi's touch layer, the driver has it report positions.
-# That is known of the 17 Ultra's Synaptics controller; whether FocalTech's
-# answers the same switch is not yet tried.
+# The FocalTech controller resumes in raw mode. Give it time to reset
+# after the panel wakes, then ask it to report coordinates again.
 [touch]
 writes = [{ path = "/sys/class/touch/touch_dev/enable_touch_raw", value = "0" }]
+wake_delay_ms = 100
 
-# The firmware of the WLAN chip is on the modem partition, which the phone
-# mounts at /vendor/firmware_mnt and its own recovery leaves unmounted.
+# The modem partition carries firmware for WLAN and the Qualcomm secure
+# services that open /data. Mount it at the installed system's
+# /vendor/firmware_mnt before starting those services.
 [firmware]
 partition = "modem"
 
@@ -40,22 +46,6 @@ mounted = ["persist"]
 # recovery's own logd loads, as the 17 Ultra's does.
 [logd]
 libraries = ["/mnt/system/system/lib64/libsysutils.so", "/mnt/system/system/lib64/libcap.so"]
-
-# What the phone's own init runs once the system has finished starting, as
-# kernel-post-boot in /vendor/etc/init/hw/init.qti.kernel.rc. The kernel
-# starts both CPU clusters on the performance governor, which holds them at
-# their highest clock, and Qualcomm's idle driver keeps idle CPUs from
-# powering down until it is told otherwise; the script hands the clusters
-# to WALT, lets idle CPUs power down and sets how the memory bus scales.
-# Without it the CPUs stay at their highest clock and voltage even while
-# idle, and the phone slowly heats up.
-[[service]]
-path = "/vendor/bin/sh"
-args = ["/vendor/bin/init.kernel.post_boot.sh"]
-libraries = ["/system/lib64", "/vendor/lib64"]
-oneshot = true
-user = "root"
-groups = ["root", "system", "wakelock", "graphics"]
 
 # WLAN: Qualcomm's Peach on PCIe (qcom,cnss-peach in its dtbo), as on the
 # 17 Ultra, whose vendor partition this phone shares file for file but for

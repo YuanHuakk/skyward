@@ -234,7 +234,7 @@ pub fn open_without_credential(keys: Option<&KeyMint>) -> Result<Opening> {
     let mut owner = Note::default();
     for user in open_users(service)? {
         let protector = protector(user)?;
-        match protector.lock {
+        match protector.screen_lock() {
             None => {
                 let note = open_user_files(service, user, None, None)?;
                 if user == OWNER {
@@ -384,8 +384,8 @@ fn protector(user: u32) -> Result<crate::user::Protector> {
             ),
         },
     };
-    // A user who has set a screen lock has what the phone recorded about
-    // it beside the blob; a user who has set none has nothing there.
+    // Older phones also recorded stretching parameters for users with no
+    // screen lock. Keep the record so the default credential can use them.
     let recorded = dir.join(format!("{id}.pwd"));
     let lock = match recorded.exists() {
         true => Some(crate::user::Lock::of(
@@ -488,19 +488,13 @@ const TAG_BYTES: usize = 16;
 /// shows at /sdcard.
 fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owner: Option<&Token>) -> Result<Note> {
     let protector = protector(user)?;
-    let stretched = match &protector.lock {
-        Some(lock) => {
-            let typed = match made_up_credential(service, user, &protector.id, owner)? {
-                Some(made_up) => made_up,
-                None => credential
-                    .with_context(|| format!("user {user} has set a screen lock, and their files do not open without it"))?
-                    .to_vec(),
-            };
-            lock.stretched(&typed).context("stretch the credential")?
-        }
-        None => crate::user::stretched_without_credential(),
+    let lock = protector.screen_lock();
+    let made_up = match lock {
+        Some(_) => made_up_credential(service, user, &protector.id, owner)?,
+        None => None,
     };
-    let (secret, note) = match (&protector.bound, &protector.lock) {
+    let stretched = protector.stretched(made_up.as_deref().or(credential)).with_context(|| format!("stretch the credential for user {user}"))?;
+    let (secret, note) = match (&protector.bound, protector.gatekeeper_enrollment()) {
         // The weaver checks the credential itself, and gives back the value
         // the secret is bound to only for the right one. The key holding
         // the secret is then guarded by nothing else.
@@ -511,14 +505,14 @@ fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owne
             let value = weaver.read(*slot, &key)?;
             (crate::user::weaver_protector_secret(&stretched, &value), None)
         }
-        // The key holding this user's secret is guarded by the screen lock,
-        // so the secure world has to be shown the credential itself before
-        // it will use that key.
-        (Bound::Secdiscardable(secdiscardable), Some(lock)) => {
+        // Gatekeeper has to verify an enrolled credential before the secure
+        // world will use the key holding this user's secret.
+        (Bound::Secdiscardable(secdiscardable), Some(enrolled)) => {
+            anyhow::ensure!(!enrolled.is_empty(), "user {user} has a screen lock with no Gatekeeper enrollment");
             let (binder, hardware) = (Binder::open()?, Binder::hardware()?);
             let note = Gatekeeper::open(&binder, &hardware)?.verify(
                 TYPED_SLOT + user,
-                &lock.enrolled,
+                enrolled,
                 &crate::user::gatekeeper_password(&stretched),
             )?;
             (crate::user::protector_secret(&stretched, secdiscardable), Some(note))

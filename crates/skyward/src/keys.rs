@@ -5,10 +5,10 @@
 //! otherwise after an update is followed as it is.
 
 use anyhow::{Context, Result};
-use skyward_config::Service;
+use skyward_config::{DeviceConfig, Service};
 use skyward_programs::naming::{self, Does};
 use skyward_programs::phone::{self, Partition, Phone, PARTITIONS};
-use skyward_programs::secure::{self, Driver, Step};
+use skyward_programs::secure::{self, Driver, Started, Step};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -34,14 +34,22 @@ pub struct Found {
 /// `libraries` is where the libraries the phone's partitions were built
 /// against are opened, on a phone that carries them as a bundle of their
 /// own: each of its programs is given the folder among its own.
-pub fn found(slot: skyward_vab::Slot, libraries: Option<&Path>) -> Result<Found> {
+pub fn found(slot: skyward_vab::Slot, libraries: Option<&Path>, cfg: &DeviceConfig) -> Result<Found> {
     let mut phone = read(slot, libraries)?;
     let unnamed = naming::steps(&phone)?;
     if !unnamed.is_empty() {
-        name(&unnamed)?;
+        name(unnamed, &cfg.vendor_crypto_preloads)?;
         phone = read(slot, libraries)?;
     }
-    Ok(Found { described: phone.told_of(), steps: secure::steps(&phone) })
+    let steps = secure::steps(&phone).map(|mut steps| {
+        for step in &mut steps {
+            if let Step::Start(program) = step {
+                preload(program, &cfg.vendor_crypto_preloads);
+            }
+        }
+        steps
+    });
+    Ok(Found { described: phone.told_of(), steps })
 }
 
 /// The phone as the partitions of the slot's installed system describe it,
@@ -66,16 +74,17 @@ fn read(slot: skyward_vab::Slot, libraries: Option<&Path>) -> Result<Phone> {
 /// value as the properties stand by then, the programs having set theirs.
 /// Init goes on however a program ends, and a property whose value names
 /// one nobody has set stays unset, as init leaves it.
-fn name(does: &[Does]) -> Result<()> {
+fn name(does: Vec<Does>, preloads: &[String]) -> Result<()> {
     for one in does {
         match one {
-            Does::Run(program) => {
-                let status = crate::services::once(program)?;
+            Does::Run(mut program) => {
+                preload(&mut program, preloads);
+                let status = crate::services::once(&program)?;
                 skyward_sys::kmsg(&format!("ran {} {}, which ended: {status}", program.service.path, program.service.args.join(" ")))?;
             }
-            Does::Set { name, value } => match phone::expand(value, skyward_sys::prop) {
+            Does::Set { name, value } => match phone::expand(&value, skyward_sys::prop) {
                 Some(value) => {
-                    skyward_sys::set_prop(name, &value)?;
+                    skyward_sys::set_prop(&name, &value)?;
                     skyward_sys::kmsg(&format!("{name} is {value}, as the phone's init sets it"))?;
                 }
                 None => skyward_sys::kmsg(&format!("{name} stays unset, as the phone's init leaves it: nothing has set what {value} names"))?,
@@ -83,6 +92,20 @@ fn name(does: &[Does]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Give vendor programs their own runtime where their copies of shared
+/// libraries require it. The recovery's Binder libraries still come first.
+fn preload(program: &mut Started, paths: &[String]) {
+    let path = Path::new(&program.service.path);
+    if paths.is_empty() || !(path.starts_with("/vendor") || path.starts_with("/odm")) {
+        return;
+    }
+    let preloads = paths.join(":");
+    match program.environment.iter_mut().find(|(name, _)| name == "LD_PRELOAD") {
+        Some((_, value)) => *value = format!("{preloads}:{value}"),
+        None => program.environment.push(("LD_PRELOAD".to_string(), preloads)),
+    }
 }
 
 /// The programs among `steps`, as the recovery keeps them running.

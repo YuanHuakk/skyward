@@ -483,15 +483,17 @@ impl Station {
             "{} has {} ({}) through {:?} for {} s, kept again after {} s",
             self.cfg.interface, lease.address, lease.mask, lease.router, lease.seconds, lease.renew
         ));
-        *self.servers.lock().expect("the DNS servers are not held by a thread that panicked") = lease.dns.clone();
         let mut link = Link::new(&lease, r.mac);
-        // An address kept keeps how far its network was found to reach; a
-        // new one has it looked at.
+        if lease.dns.is_empty() && let Some(gateway) = link.dns.first() {
+            let _ = skyward_sys::kmsg(&format!("{} was offered no DNS server, trying the gateway {gateway}", self.cfg.interface));
+        }
+        *self.servers.lock().expect("the DNS servers are not held by a thread that panicked") = link.dns.clone();
+        // A lease with unchanged routing and DNS keeps its reachability.
         link.reach = match &self.state.joined {
-            Some(Joined { stage: Stage::Connected(had), .. }) if same => had.reach.clone(),
+            Some(Joined { stage: Stage::Connected(had), .. }) if same && had.dns == link.dns => had.reach.clone(),
             _ => None,
         };
-        let look = link.reach.is_none().then(|| lease.dns.clone());
+        let look = link.reach.is_none().then(|| link.dns.clone());
         r.lease = Some(Held { lease, at: Instant::now(), phase: 0 });
         if let Some(j) = &mut self.state.joined {
             j.stage = Stage::Connected(link);

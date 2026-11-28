@@ -907,6 +907,15 @@ fn show_closed(app: &mut App, closed: &[Closed]) -> Result<()> {
     Ok(())
 }
 
+/// Check an already mounted data partition for a user's surviving CE key.
+fn user_storage_unlocked(user: u32) -> bool {
+    if user == 0 && !mount::is_mount_point(Path::new(skyward_crypto::data::SDCARD)).unwrap_or(false) {
+        return false;
+    }
+    let folder = Path::new("/data/system_ce").join(user.to_string());
+    skyward_crypto::fscrypt::unlocked(&folder).unwrap_or(false)
+}
+
 /// What the file manager lists for a folder: its entries, folders and
 /// links to folders first, then by name ignoring case, each folder with how
 /// many entries it holds. An entry gone by the time it is looked at, as
@@ -1153,6 +1162,8 @@ struct Pages<'a> {
     shown_clock: String,
     /// The page shown first, until it has been told it shows.
     arriving: Option<Incoming>,
+    /// The decrypt page shown at startup goes home once its work is done.
+    decrypt_on_start: bool,
     /// The readings are taken again on a thread of their own; those taken
     /// here as work ends say how it left the phone, and readings started
     /// before them are out of date.
@@ -1271,6 +1282,9 @@ impl<'a> Pages<'a> {
             surface.rest()?;
             surface.present(&Canvas::new(w, h))?;
             surface.settle()?;
+            if let Some(ms) = cfg.touch.wake_delay_ms {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
         }
         eprintln!("display {}", surface.describe());
         let inputs = Inputs::open(w, h, cfg.touch.writes.clone())?;
@@ -1278,10 +1292,12 @@ impl<'a> Pages<'a> {
         let control = Control::open()?;
         let haptics = cfg.haptics.as_ref().map(Haptics::open).transpose()?;
         let backlight = Backlight::open()?;
+        let decrypt_on_start = cfg.decrypt_on_start && request.work == Work::Menu && start == Screen::Home;
         let first = match &request.work {
             Work::Fastboot => Screen::Fastboot,
             Work::PromptWipeData => Screen::CantStart,
             Work::Unsupported(_) => Screen::Unhandled,
+            Work::Menu if decrypt_on_start => Screen::Decrypt,
             Work::Menu
             | Work::Exit
             | Work::Update(_)
@@ -1413,6 +1429,7 @@ impl<'a> Pages<'a> {
             keeper,
             shown_clock: String::new(),
             arriving: Some(Incoming::Arrived),
+            decrypt_on_start,
             readings,
             read_at,
             asked: None,
@@ -1720,6 +1737,7 @@ impl<'a> Pages<'a> {
     fn show(&mut self, now: u64) -> Result<(bool, bool)> {
         let panel = self.app.panel(now);
         let mut shown = false;
+        let waking = !self.surface.is_on();
         if panel.is_some() {
             // A display turned off comes on again with a frame drawn for it.
             if self.app.take_dirty() || !self.surface.is_on() {
@@ -1753,6 +1771,13 @@ impl<'a> Pages<'a> {
             // Lit, a panel that came on again switches to its fastest
             // refresh.
             self.surface.speed_up()?;
+            if waking && self.inputs.has_panel() && let Some(ms) = self.cfg.touch.wake_delay_ms {
+                self.surface.settle()?;
+                std::thread::sleep(Duration::from_millis(ms));
+                if let Err(e) = self.inputs.configure_touch() {
+                    skyward_sys::kmsg(&format!("could not restore touchscreen settings after wake: {e:#}"))?;
+                }
+            }
             self.rested_at = None;
         } else if self.surface.is_on() {
             // With the backlight off, the panel rests, and the touch
@@ -2365,6 +2390,11 @@ impl Pages<'_> {
                     log_mounted(mounted)?;
                 }
                 self.closed = opening.closed;
+                // Restarting the recovery service keeps the keys already in
+                // the kernel. Ask only for credentials still needed.
+                if self.decrypt_on_start && opening.mounted.is_none() && skyward_sys::runs_again() {
+                    self.closed.retain(|user| !user_storage_unlocked(user.user));
+                }
                 show_closed(&mut self.app, &self.closed)?;
                 follow_system_zone(&mut self.app, kept_time_zone()?.as_deref(), &self.info)?;
             }
@@ -2387,6 +2417,10 @@ impl Pages<'_> {
                 skyward_sys::kmsg(&format!("what was entered did not open the user's files: {why}"))?;
                 self.app.unlock_failed(why, now);
             }
+        }
+        if self.decrypt_on_start && self.app.state.data == Data::Open {
+            self.app.enter_recovery();
+            self.decrypt_on_start = false;
         }
         // Screenshots taken while internal storage was closed go into
         // the gallery's once it opens.
@@ -2497,8 +2531,13 @@ impl Pages<'_> {
             // after it.
             let mut queue = VecDeque::from(effects);
             while let Some(fx) = queue.pop_front() {
-                eprintln!("effect {fx:?}");
+                if !matches!(fx, Effect::Unlock { .. }) {
+                    eprintln!("effect {fx:?}");
+                }
                 queue.extend(self.effect(fx, now)?);
+            }
+            if self.app.screen() != Screen::Decrypt {
+                self.decrypt_on_start = false;
             }
         }
         Ok(())
